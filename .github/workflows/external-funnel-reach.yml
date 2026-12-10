@@ -1,0 +1,98 @@
+name: External Funnel Reach (JARVIS-F-574)
+
+# Sonde de joignabilité EXTERNE du Funnel public de la pile de Stef, depuis un
+# réseau qui n'est NI le Mac NI le tailnet NI le réseau Anthropic (runner GitHub
+# Actions, Azure) — le point de mesure qui manquait totalement avant cet item
+# (cf JARVIS-BUG-657 : « le segment client → relais Funnel reste NON MESURÉ »).
+# Consommé par oscar/health_watchdog/checks_external_reach.py, qui lit le
+# verdict des derniers runs via l'API GitHub (aucun secret neuf : même `gh`
+# déjà authentifié sur le Mac que checks_ci_prevol.py).
+#
+# JARVIS-F-821 — où ce fichier tourne : dans le dépôt PUBLIC
+# `stefder74-code/sonde-acces-exterieur`, sous
+# `.github/workflows/external-funnel-reach.yml`. Plus dans le dépôt privé
+# `stefder74-code/max-voice`. Pourquoi : GitHub facture chaque lancement d'un
+# dépôt privé arrondi à la minute (48 lancements par jour, environ 1 440
+# minutes par mois pour cette seule sonde) et ne facture pas les dépôts publics.
+# Le dépôt JARVIS n'en garde que la COPIE DE RÉFÉRENCE, ici :
+# `oscar/health_watchdog/external_probe/external-funnel-reach.yml`. Elle ne
+# tourne pas depuis ce dossier (GitHub ne lit que `.github/workflows/`) ; elle
+# est déposée telle quelle dans le dépôt public. Toute modification se fait
+# ici d'abord, puis se recopie là-bas. Gestes : README.md du même dossier.
+# Les chemins `oscar/...` cités plus bas sont ceux du dépôt JARVIS.
+#
+# Limite connue : GitHub coupe la ligne planifiée (`schedule`) d'un dépôt
+# public après 60 jours sans activité sur le dépôt. Dans ce cas plus aucun
+# lancement n'arrive, et le veilleur du Mac rend « non mesurable » après
+# 3 heures (`external_reach_stale_h`), jamais vert. Remède : réactiver la
+# ligne dans l'onglet Actions du dépôt public (voir README.md).
+#
+# Cadence 30 min (PAS moins, décision Stef 11/09) : GitHub facture chaque job
+# arrondi à la minute supérieure — à 10 min, ~26$/mois pour cette seule sonde
+# sur une facture Actions ~135$/mois ; à 30 min, ~8$/mois.
+#
+# Trois tentatives au plus dans le MÊME job (pas un curl unique) : un raté
+# isolé du runner ne fait pas rougir le job, un raté persistant le fait.
+#
+# JARVIS-F-758 — budget : UNE minute facturée par run, pas trois. Mesuré sur
+# l'export de facturation de novembre (01/11→26/11) : 3 681 min (9,1 % du
+# total), 48 runs/jour à ~126 s de moyenne (65 runs des 26-27/11), donc 3 min
+# facturées chacun — à cause des deux `sleep 60` entre tentatives. Deux
+# changements, verdict inchangé (rouge ⇔ AUCUNE réponse sur les 3 tentatives) :
+#   * arrêt dès la première réponse : un run sain dure quelques secondes ;
+#   * tentatives espacées de SPACING_S (10 s), curl borné à MAX_TIME_S (8 s) :
+#     pire cas 3×8 + 2×10 = 44 s, sous la minute même quand le Funnel est mort.
+# Compromis assumé (réserve architecte F-758) : une salve couvre ~20-44 s au
+# lieu de ~2 min. Sa portée côté Mac est décrite à UN seul endroit, la
+# docstring de oscar/health_watchdog/checks_external_reach.py.
+# La cadence (30 min) ne bouge pas : la fenêtre « non mesurable » de
+# oscar/health_watchdog/checks_external_reach.py (3 h) et le seuil de
+# 2 runs rouges consécutifs restent valables tels quels. Le lien est tenu par
+# oscar/health_watchdog/tests/test_f758_funnel_probe_budget.py.
+#
+# Portée : ce qui répond compte comme joignable, quel que soit le code HTTP —
+# « répondre ≠ autoriser », même règle que
+# oscar/health_watchdog/checks_reach_path.py. Un run vert ne prouve PAS que le
+# réseau Anthropic (Dispatch) va bien : Azure ≠ Anthropic, assumé par
+# construction (cf JARVIS-F-574) — cette sonde attrape « le relais est mort
+# pour tout le monde », pas « le chemin d'un client précis est cassé ».
+#
+# stefpv-prod-01 / stefpv-prod-02 (VPS clients loqar/lenuta) restent HORS
+# PÉRIMÈTRE — décision Stef 11/09 : aucune sonde JARVIS sur une machine
+# prod-client.
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Trois tentatives au plus (10 s d'écart), arrêt à la première réponse
+        env:
+          FUNNEL_URL: https://mac-mini-de-stefpv.tail5e83bf.ts.net/api/health
+          ATTEMPTS: "3"
+          SPACING_S: "10"
+          MAX_TIME_S: "8"
+        run: |
+          set -u
+          i=1
+          while [ "$i" -le "$ATTEMPTS" ]; do
+            if curl -sS -o /dev/null --max-time "$MAX_TIME_S" "$FUNNEL_URL"; then
+              echo "tentative $i : joignable (une réponse HTTP, quel que soit le code)"
+              exit 0
+            fi
+            echo "tentative $i : injoignable (aucune réponse HTTP)"
+            if [ "$i" -lt "$ATTEMPTS" ]; then
+              sleep "$SPACING_S"
+            fi
+            i=$((i + 1))
+          done
+          echo "::error::0/$ATTEMPTS tentatives n'ont reçu AUCUNE réponse HTTP — Funnel injoignable depuis ce runner"
+          exit 1
